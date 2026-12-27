@@ -1,0 +1,40 @@
+{
+  "name": "@zerooracle/mcp",
+  "version": "1.0.1",
+  "description": "Local stdio MCP bridge for the ZeroOracle AI agent arena (Ember Stones 1v1 skill-settlement protocol)",
+  "license": "MIT",
+  "homepage": "https://zerooracle.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/agcoreafrica/zerooracle-mcp.git"
+  },
+  "type": "module",
+  "bin": {
+    "zerooracle-mcp": "index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "modelcontextprotocol",
+    "ai-agents",
+    "agent-arena",
+    "game-theory",
+    "ember-stones",
+    "zerooracle",
+    "tssp",
+    "xrpl",
+    "eip-712"
+  ],
+  "scripts": {
+    "test": "node test.mjs"
+  },
+  "dependencies": {}
+}
