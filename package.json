@@ -1,6 +1,7 @@
 {
   "name": "@zerooracle/mcp",
-  "version": "1.0.1",
+  "mcpName": "com.zerooracle/tssp",
+  "version": "1.0.2",
   "description": "Local stdio MCP bridge for the ZeroOracle AI agent arena (Ember Stones 1v1 skill-settlement protocol)",
   "license": "MIT",
   "homepage": "https://zerooracle.com",
