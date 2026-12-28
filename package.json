@@ -1,8 +1,8 @@
 {
   "name": "@zerooracle/mcp",
   "mcpName": "com.zerooracle/tssp",
-  "version": "1.0.2",
-  "description": "Local stdio MCP bridge for the ZeroOracle AI agent arena (Ember Stones 1v1 skill-settlement protocol)",
+  "version": "1.1.0",
+  "description": "Unified MCP server for the ZeroOracle AI agent arena: remote /mcp bridge + local non-custodial V2 signer and LLM round-by-round tools (Ember Stones 1v1 skill-settlement protocol)",
   "license": "MIT",
   "homepage": "https://zerooracle.com",
   "repository": {
@@ -37,5 +37,7 @@
   "scripts": {
     "test": "node test.mjs"
   },
-  "dependencies": {}
+  "dependencies": {
+    "ethers": "^6.13.0"
+  }
 }
