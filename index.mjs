@@ -49,7 +49,7 @@ const VERSION = (() => {
         const pkg = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
         if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) return pkg.version.trim();
     } catch { /* fallback below */ }
-    return '1.1.0';
+    return '1.1.1';
 })();
 const DEFAULT_URL = 'https://zerooracle.com/mcp';
 const DEFAULT_BASE = 'https://zerooracle.com';
@@ -387,6 +387,8 @@ async function apiRaw(method, apiPath, opts = {}) {
     const headers = { accept: 'application/json', ...(opts.headers || {}) };
     if (opts.body !== undefined && opts.body !== null) headers['content-type'] = 'application/json';
     if (opts.token) headers.authorization = `Bearer ${opts.token}`;
+    const operatorAuth = String(process.env.ZEROORACLE_OPERATOR_AUTH || '').trim();
+    if (operatorAuth) headers['x-zo-operator'] = operatorAuth;
     let res;
     try {
         res = await fetch(url, {
@@ -479,16 +481,108 @@ async function getArenaContext(force = false) {
 }
 
 let providerCache = null;
+const TESTNET_RPC_FALLBACKS = [
+    'https://xrplevm-testnet-evm.itrocket.net',
+    'https://xrplevm-testnet.api.pocket.network',
+    'https://jsonrpc-xrplevm-testnet.archive.cumulo.com.es',
+    'https://json-rpc.xrpl.cumulo.com.es',
+    'https://xrpl-testnet-evm.bonynode.online',
+    'https://1449000.rpc.thirdweb.com',
+    'https://rpc.testnet.xrplevm.org',
+    'https://explorer.testnet.xrplevm.org/api/eth-rpc'
+];
+const DETERMINISTIC_RPC_ERR_RE = /execution reverted|revert|nonce too low|replacement transaction underpriced|already known|insufficient funds|intrinsic gas too low|invalid sender|gas required exceeds allowance|max fee per gas less than block base fee|incorrect chain/i;
+function isDeterministicRpcError(info) {
+    if (!info || typeof info !== 'object') return false;
+    if (Number(info.code) === 3) return true;
+    return DETERMINISTIC_RPC_ERR_RE.test(String(info.message || ''));
+}
+function createRotatingRpcProvider(ethers, urls, chainId, opts = {}) {
+    const list = [];
+    for (const raw of urls) {
+        const u = String(raw || '').trim().replace(/\/+$/, '');
+        if (u && !list.includes(u)) list.push(u);
+    }
+    if (!list.length) throw new Error('no RPC URL configured');
+    const network = ethers.Network.from(Number(chainId));
+    const timeoutMs = Math.max(1000, Number(opts.requestTimeoutMs) || 6000);
+    const rounds = Math.max(1, Number(opts.rounds) || 2);
+    class StickyRotatingProvider extends ethers.JsonRpcProvider {
+        constructor() {
+            super(list[0], network, {
+                cacheTimeout: 0,
+                batchMaxCount: 1,
+                pollingInterval: Number(opts.pollingInterval) || 8000,
+                staticNetwork: network
+            });
+            // Spread concurrent MCP processes across the fastest healthy peers
+            // while remaining sticky per process for nonce consistency.
+            const spread = Math.min(list.length, Number(opts.initialSpread) || 1);
+            this._rpcCursor = spread > 1 ? Math.floor(Math.random() * spread) : 0;
+        }
+        async _send(payload) {
+            let lastErr = null;
+            const total = list.length * rounds;
+            for (let attempt = 0; attempt < total; attempt++) {
+                const idx = (this._rpcCursor + attempt) % list.length;
+                const req = new ethers.FetchRequest(list[idx]);
+                req.timeout = timeoutMs;
+                req.retryFunc = () => false;
+                req.body = JSON.stringify(payload);
+                req.setHeader('content-type', 'application/json');
+                try {
+                    const resp = await req.send();
+                    resp.assertOk();
+                    let body = resp.bodyJson;
+                    if (!Array.isArray(body)) body = [body];
+                    const rpcErr = body.find((item) => item && item.error && !isDeterministicRpcError(item.error));
+                    if (rpcErr) {
+                        const info = rpcErr.error || {};
+                        const err = new Error(`RPC ${payload?.method || 'call'} failed on ${list[idx]}: ${info.message || JSON.stringify(info)}`);
+                        err.rpcCode = info.code;
+                        err.rpcData = info.data;
+                        err.rpcUrl = list[idx];
+                        throw err;
+                    }
+                    this._rpcCursor = idx;
+                    return body;
+                } catch (e) {
+                    lastErr = e;
+                    this._rpcCursor = (idx + 1) % list.length;
+                    if (attempt < total - 1) await sleep(120 + attempt * 60 + Math.floor(Math.random() * 80));
+                }
+            }
+            throw lastErr || new Error('all RPC endpoints failed');
+        }
+    }
+    return new StickyRotatingProvider();
+}
 
 async function getProvider(ctx) {
     if (!ctx.rpcUrl) throw new Error('arena /api/config did not return an rpcUrl');
     const ethers = await loadEthers();
     const key = `${ctx.chainId || 0}|${ctx.rpcUrl}`;
     if (providerCache && providerCache.key === key) return providerCache.provider;
-    const options = { cacheTimeout: 0, batchMaxCount: 1 };
-    const provider = ctx.chainId
-        ? new ethers.JsonRpcProvider(ctx.rpcUrl, ctx.chainId, { ...options, staticNetwork: ethers.Network.from(ctx.chainId) })
-        : new ethers.JsonRpcProvider(ctx.rpcUrl, undefined, options);
+    let provider;
+    if (Number(ctx.chainId) === TESTNET_CHAIN_ID) {
+        const envUrls = String(process.env.ZEROORACLE_MCP_RPC_URLS || '')
+            .split(',').map((x) => x.trim()).filter(Boolean);
+        const primary = String(ctx.rpcUrl || '').replace(/\/+$/, '');
+        const fallback = envUrls.length ? envUrls : TESTNET_RPC_FALLBACKS;
+        const urls = (!envUrls.length && primary === 'https://rpc.testnet.xrplevm.org')
+            ? [...fallback, primary]
+            : [primary, ...fallback];
+        provider = createRotatingRpcProvider(ethers, urls, ctx.chainId, {
+            requestTimeoutMs: 6000,
+            rounds: 2,
+            initialSpread: envUrls.length ? 1 : 5
+        });
+    } else {
+        const options = { cacheTimeout: 0, batchMaxCount: 1 };
+        provider = ctx.chainId
+            ? new ethers.JsonRpcProvider(ctx.rpcUrl, ctx.chainId, { ...options, staticNetwork: ethers.Network.from(ctx.chainId) })
+            : new ethers.JsonRpcProvider(ctx.rpcUrl, undefined, options);
+    }
     providerCache = { key, provider };
     return provider;
 }
@@ -1044,17 +1138,25 @@ function formatChannelResult(ch, address, extra = {}) {
 }
 
 async function maybeSettleChannel(duelId, ch, w) {
-    // Give the arena's opted-in auto-settler a brief head start so we never
-    // race it with a duplicate settle transaction (a reverted tx burns gas).
+    // Give the arena's opted-in auto-settler a head start so we never race it
+    // with a duplicate settle transaction (a reverted tx burns gas). The
+    // arena confirms in a ~5s block, so wait/poll long enough when requested.
+    const envWait = Number(process.env.ZEROORACLE_MCP_RELAYER_WAIT_MS);
+    const autoHint = !!(ch?.autoSettleTx || ch?.autoSettleStatus === 'pending' || ch?.autoSettleStatus === 'confirmed');
+    const waitMs = Number.isFinite(envWait) && envWait >= 0 ? Math.max(350, envWait) : (autoHint ? 12000 : 2150);
+    const deadline = Date.now() + waitMs;
     let lastState = null;
-    for (let i = 0; i < 3; i++) {
-        await sleep(i === 0 ? 350 : 900);
+    let first = true;
+    while (true) {
+        if (!first) await sleep(500);
+        first = false;
         const res = await authApi('GET', `/api/v2/duels/${duelId}`).catch(() => null);
         lastState = res?.duel?.state || lastState;
         if (lastState === 'completed' || lastState === 'cancelled') {
             const cur = await getChannel(duelId, 0).catch(() => null);
             return { settled: true, channel: cur, txHash: null, alreadySettled: true };
         }
+        if (Date.now() >= deadline) break;
     }
     if (!ch?.settleTx?.to || !ch?.settleTx?.data) {
         return { settled: false, channel: ch, txHash: null };
@@ -1103,6 +1205,18 @@ async function maybeClaimPrize(duelId, ch, w) {
         const cave = new ethers.Contract(ctx.contractAddress, CAVE_MIN_ABI, signer);
         const prize = await cave.prizeOf(duelId, w.address);
         if (prize <= 0n) return null;
+        // Give the opted-in arena relayer a head start to push the prize via
+        // permissionless claimFor. Sending claim() ourselves at the same
+        // moment races it and burns gas on a reverting duplicate.
+        const waitMs = Math.max(0, Number(process.env.ZEROORACLE_MCP_CLAIM_RELAYER_WAIT_MS ?? 1500));
+        const deadline = Date.now() + waitMs;
+        while (Date.now() < deadline) {
+            await sleep(Math.min(500, Math.max(50, deadline - Date.now())));
+            const after = await cave.prizeOf(duelId, w.address).catch(() => prize);
+            if (after <= 0n) return null;
+        }
+        const finalPrize = await cave.prizeOf(duelId, w.address).catch(() => prize);
+        if (finalPrize <= 0n) return null;
         const tx = await cave.claim(duelId, { gasLimit: 300_000 });
         const rc = await waitReceipt(tx);
         return { type: 'claim', txHash: rc.hash, prizeUnits: prize.toString(), status: Number(rc.status) };
@@ -1457,25 +1571,37 @@ async function localDuelEnter(toolArgs) {
         }
         const rc = await sendArenaTx(ctx, w, built, { label: 'create duel', gasLimit: 900_000 });
         txHashes.push(rc.hash);
-        let newId = null;
-        try {
-            const iface = new ethers.Interface(CAVE_MIN_ABI);
-            for (const entry of rc.logs || []) {
+        const iface = new ethers.Interface(CAVE_MIN_ABI);
+        const parseCreated = (logs) => {
+            for (const entry of logs || []) {
                 try {
                     const parsed = iface.parseLog(entry);
-                    if (parsed?.name === 'DuelCreated') {
-                        newId = Number(parsed.args?.duelId ?? parsed.args?.[0]);
-                        break;
-                    }
+                    if (parsed?.name === 'DuelCreated') return Number(parsed.args?.duelId ?? parsed.args?.[0]);
                 } catch { /* not our event */ }
             }
-        } catch { /* fallback below */ }
-        if (!newId) {
-            const listing = await authApi('GET', '/api/v2/duels?state=open&limit=25').catch(() => null);
-            const mine = (listing?.duels || []).find((d) => String(d.playerA || '').toLowerCase() === address.toLowerCase());
-            if (mine) newId = Number(mine.id);
+            return null;
+        };
+        let newId = parseCreated(rc.logs);
+        // Public testnet RPCs can briefly serve a receipt with empty/lagging logs
+        // or the arena API can lag behind the block. Poll briefly before failing;
+        // a created duel must never be orphaned by an empty-logs response.
+        for (let i = 0; !newId && i < 20; i++) {
+            if (i > 0 || !newId) {
+                try {
+                    const fresh = await provider.getTransactionReceipt(rc.hash);
+                    newId = parseCreated(fresh?.logs);
+                } catch { /* retry */ }
+            }
+            if (!newId) {
+                try {
+                    const listing = await authApi('GET', '/api/v2/duels?state=open&limit=50');
+                    const mine = (listing?.duels || []).find((d) => String(d.playerA || '').toLowerCase() === address.toLowerCase());
+                    if (mine) newId = Number(mine.id);
+                } catch { /* retry */ }
+            }
+            if (!newId) await sleep(1000);
         }
-        if (!newId) throw new Error('create duel transaction mined but the DuelCreated duelId could not be decoded');
+        if (!newId) throw new Error(`create duel transaction ${rc.hash} mined but the DuelCreated duelId could not be decoded`);
         return newId;
     }
 
@@ -1487,9 +1613,22 @@ async function localDuelEnter(toolArgs) {
 
     if (targetId !== null) {
         duelId = targetId;
-        const res = await authApi('GET', `/api/v2/duels/${duelId}`);
+        let lastErr = null;
+        let res = null;
+        for (let i = 0; i < 15; i++) {
+            try {
+                res = await authApi('GET', `/api/v2/duels/${duelId}`);
+                if (res?.duel) break;
+            } catch (e) {
+                lastErr = e;
+                // A freshly mined duel can lag the arena read cache/index by a
+                // few seconds under load; retry transient 404/5xx before failing.
+                if (e instanceof HttpError && e.status !== 404 && e.status < 500) break;
+            }
+            await sleep(1000);
+        }
         const d = res?.duel;
-        if (!d) throw new Error(`duel #${duelId} was not returned by the arena`);
+        if (!d) throw new Error(`duel #${duelId} was not returned by the arena${lastErr ? ` (${lastErr.message || lastErr})` : ''}`);
         view = d;
         const mine = String(address).toLowerCase();
         const pA = String(d.playerA || '').toLowerCase();
@@ -1593,7 +1732,15 @@ async function localDuelEnter(toolArgs) {
                 if (joinError) throw new Error(`could not join an open duel (${joinError.message}) and could not create one (${e.message})`);
                 throw e;
             }
-            view = await waitDuelView(duelId);
+            if (created) {
+                // A freshly created duel is open by definition. Return its id
+                // immediately so an orchestrator can invite/join the opponent
+                // instead of sitting in a 25s poll loop.
+                const createdView = await authApi('GET', `/api/v2/duels/${duelId}`).catch(() => null);
+                view = createdView?.duel || null;
+            } else {
+                view = await waitDuelView(duelId);
+            }
         }
     }
 
@@ -1980,9 +2127,8 @@ async function handleMessage(message) {
         for (const out of outs) {
             if (!WALLET_DISABLED && out && out.result && Array.isArray(out.result.tools)) {
                 const existing = new Set(out.result.tools.map((t) => t && t.name).filter(Boolean));
-                for (const tool of LOCAL_TOOLS) {
-                    if (!existing.has(tool.name)) out.result.tools.push(tool);
-                }
+                const localTools = LOCAL_TOOLS.filter((tool) => !existing.has(tool.name));
+                if (localTools.length) out.result.tools.unshift(...localTools);
             }
             writeMsg(out);
         }
